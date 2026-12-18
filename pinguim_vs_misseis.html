@@ -1,0 +1,1696 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Pinguim vs Mísseis</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+           touch-action: none; user-select: none; -webkit-user-select: none;
+           -webkit-tap-highlight-color: transparent; outline: none; }
+</style>
+</head>
+<body>
+<canvas id="g"></canvas>
+<script>
+"use strict";
+/* ======================================================================
+   PENGUIM vs MISSEIS — versão mobile (HTML5 Canvas, arquivo único)
+   Port fiel do jogo Python+Pygame: mesma física, mesma arte procedural,
+   mesmos efeitos sonoros gerados por código (nenhum arquivo externo).
+   Controles por toque:
+     • stick analógico esquerdo (toque e arraste) — mover e direcionar o dash
+     • PULO — pular (segure p/ mais alto; 2º toque no ar = pulo duplo)
+     • DASH — dash na direção do stick (ou para a frente, se neutro)
+     • botões de pausa e som no canto superior direito
+   Tela cheia real: a viewport acompanha a proporção do aparelho
+   (sem barras pretas); barra de status e navegação ficam ocultas no app.
+   ====================================================================== */
+
+const TAU = Math.PI * 2;
+
+// ----------------------------- CONFIGURAÇÕES ------------------------------
+// A viewport dinâmica (VW, VH) é recalculada ao redimensionar: a altura
+// lógica permanece ~600 e a largura acompanha a proporção da tela.
+let VW = 900, VH = 600;
+const MUNDO_LARG = 1800, MUNDO_ALT = 1100;  // mapa completo
+const GRAVIDADE = 1600.0, VEL_MOV = 270.0, ACEL_MOV = 2000.0, ATRITO = 2600.0;
+const IMPULSO_PULO = 640.0, CORTE_PULO = 220.0;
+const TEMPO_COYOTE = 0.12, TEMPO_BUFFER = 0.14, DOUBLE_JUMP_MULT = 0.5;
+const DASH_MIN = 380.0, DASH_MAX = 620.0, DASH_DUR = 0.16, DASH_RECARGA = 0.9;
+const CAM_SUAVIZEZ = 6.0;
+const PAES_ATIVOS = 3, FASES = 3;
+const META_PAES = [10, 20, 30];
+const VIDAS_INICIAIS = 3, VIDAS_MAX = 5, INVENCIBILIDADE = 2.0;
+const RAIO_EXPLOSAO = 58.0, ALCANCE_PAO = 30.0;
+const JOGADOR_LARG = 34, JOGADOR_ALT = 46;
+
+// ------------------------------- CORES ------------------------------------
+const PRETO = "rgb(24,26,34)";
+const PRETO_SUAVE = "rgb(40,46,64)";
+const BRANCO = "rgb(245,248,252)";
+const LARANJA = "rgb(255,152,46)";
+const VERMELHO = "rgb(222,62,52)";
+const VERMELHO_ESCURO = "rgb(168,40,36)";
+const GELO = "rgb(158,208,234)";
+const GELO_ESCURO = "rgb(88,138,172)";
+const GELO_CLARO = "rgb(222,240,250)";
+const CASCA = "rgb(198,134,66)";
+const CASCA_ESCURA = "rgb(158,100,46)";
+const PAO_COR = "rgb(240,214,160)";
+const PRATA = "rgb(202,208,218)";
+const AZUL_JANELA = "rgb(96,168,226)";
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+// --------------------------- SONS PROCEDURAIS -----------------------------
+// Todos os efeitos (e a trilha) são gerados por código — nenhum arquivo.
+const TAXA_AMOSTRAGEM = 22050;
+let audioCtx = null, audioOk = false, mutado = false;
+const buffers = {};
+let musicaBuf = null, musicaSrc = null;
+
+function gerarTom(freqInicial, durMs, volume, forma, freqFinal) {
+  if (volume === undefined) volume = 0.3;
+  if (!forma) forma = "seno";
+  const n = Math.max(1, Math.round(TAXA_AMOSTRAGEM * durMs / 1000));
+  const buf = new Float32Array(n);
+  let fase = 0.0;
+  for (let i = 0; i < n; i++) {
+    const prog = i / n;
+    const freq = (freqFinal !== null && freqFinal !== undefined)
+      ? freqInicial + (freqFinal - freqInicial) * prog : freqInicial;
+    fase += TAU * freq / TAXA_AMOSTRAGEM;
+    let amostra;
+    if (forma === "quadrada") amostra = Math.sin(fase) >= 0 ? 1.0 : -1.0;
+    else if (forma === "serra") amostra = 2.0 * ((fase / TAU) % 1.0) - 1.0;
+    else amostra = Math.sin(fase);
+    const envelope = Math.min(1.0, i / (TAXA_AMOSTRAGEM * 0.004)) * Math.pow(1.0 - prog, 1.4);
+    buf[i] = amostra * volume * envelope;
+  }
+  return buf;
+}
+
+function gerarSequencia(notas) {
+  const partes = notas.map(nota => gerarTom(nota[0], nota[1], nota[3], nota[2],
+    nota.length > 4 ? nota[4] : null));
+  return concatenar(...partes);
+}
+
+function gerarRuido(durMs, volume) {
+  if (volume === undefined) volume = 0.5;
+  const n = Math.max(1, Math.round(TAXA_AMOSTRAGEM * durMs / 1000));
+  const buf = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const prog = i / n;
+    buf[i] = (Math.random() * 2.0 - 1.0) * Math.pow(1.0 - prog, 2) * volume;
+  }
+  return buf;
+}
+
+function concatenar(...partes) {
+  let total = 0;
+  for (const p of partes) total += p.length;
+  const out = new Float32Array(total);
+  let off = 0;
+  for (const p of partes) { out.set(p, off); off += p.length; }
+  return out;
+}
+
+// Trilha ambiente: laço de 8 s (baixo + arpejo suave, compassos Am–F–C–G).
+function gerarMusica() {
+  const dur = 8.0;
+  const n = Math.round(TAXA_AMOSTRAGEM * dur);
+  const out = new Float32Array(n);
+  const nota = (t0, freq, durN, vol, forma) => {
+    const partes = gerarTom(freq, durN * 1000, vol, forma, null);
+    const i0 = Math.round(t0 * TAXA_AMOSTRAGEM);
+    for (let i = 0; i < partes.length; i++) {
+      const idx = i0 + i;
+      if (idx >= n) break;
+      out[idx] += partes[i];
+    }
+  };
+  const barras = [
+    { baixo: 110.00, arp: [220.00, 261.63, 329.63, 440.00] },
+    { baixo: 87.31,  arp: [174.61, 220.00, 261.63, 349.23] },
+    { baixo: 130.81, arp: [261.63, 329.63, 392.00, 523.25] },
+    { baixo: 98.00,  arp: [196.00, 246.94, 293.66, 392.00] },
+  ];
+  barras.forEach((b, bi) => {
+    const t0 = bi * 2.0;
+    nota(t0, b.baixo, 2.0, 0.10, "seno");
+    b.arp.forEach((f, ai) => nota(t0 + ai * 0.5, f, 0.42, 0.055, "seno"));
+    nota(t0 + 1.0, b.arp[3] * 2, 0.3, 0.02, "seno"); // brilho ocasional
+  });
+  return out;
+}
+
+function inicializarSons() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new AC();
+  } catch (e) { audioOk = false; return false; }
+  try {
+    const pares = [
+      ["explosao", concatenar(gerarRuido(450, 0.55), gerarTom(180, 400, 0.4, "serra", 40))],
+      ["pulo", gerarTom(320, 130, 0.22, "seno", 640)],
+      ["dash", concatenar(gerarRuido(150, 0.26), gerarTom(760, 150, 0.15, "seno", 240))],
+      ["coletar", gerarSequencia([[660, 70, "seno", 0.28], [990, 110, "seno", 0.28]])],
+      ["dano", gerarTom(240, 260, 0.32, "quadrada", 70)],
+      ["nivel", gerarSequencia([[440, 80, "seno", 0.25], [660, 80, "seno", 0.25], [880, 140, "seno", 0.25]])],
+      ["vitoria", gerarSequencia([[523, 130, "seno", 0.3], [659, 130, "seno", 0.3],
+        [784, 130, "seno", 0.3], [1046, 320, "seno", 0.3]])],
+    ];
+    for (const [nome, dados] of pares) {
+      const b = audioCtx.createBuffer(1, dados.length, TAXA_AMOSTRAGEM);
+      b.copyToChannel(dados, 0);
+      buffers[nome] = b;
+    }
+    musicaBuf = audioCtx.createBuffer(1, gerarMusica().length, TAXA_AMOSTRAGEM);
+    musicaBuf.copyToChannel(gerarMusica(), 0);
+    audioOk = true;
+  } catch (e) { audioOk = false; }
+  return audioOk;
+}
+
+function desbloquearAudio() {
+  if (!audioCtx) {
+    if (inicializarSons() && !mutado) iniciarMusica();
+  } else {
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    if (!mutado && !musicaSrc) iniciarMusica();
+  }
+}
+
+function tocar(nome) {
+  if (!audioOk || mutado || !audioCtx) return;
+  const b = buffers[nome];
+  if (!b) return;
+  try {
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    const src = audioCtx.createBufferSource();
+    src.buffer = b;
+    src.connect(audioCtx.destination);
+    src.start();
+  } catch (e) { /* áudio indisponível: segue o jogo */ }
+}
+
+function iniciarMusica() {
+  if (!audioOk || mutado || musicaSrc || !audioCtx) return;
+  try {
+    musicaSrc = audioCtx.createBufferSource();
+    musicaSrc.buffer = musicaBuf;
+    musicaSrc.loop = true;
+    const ganho = audioCtx.createGain();
+    ganho.gain.value = 0.9;
+    musicaSrc.connect(ganho);
+    ganho.connect(audioCtx.destination);
+    musicaSrc.start();
+  } catch (e) { musicaSrc = null; }
+}
+
+function pararMusica() {
+  if (musicaSrc) {
+    try { musicaSrc.stop(); } catch (e) {}
+    musicaSrc = null;
+  }
+}
+
+function alternarSom() {
+  mutado = !mutado;
+  if (mutado) pararMusica();
+  else if (audioCtx) iniciarMusica();
+}// ------------------------------ CANVAS / TELA -----------------------------
+// Tela cheia real: o canvas cobre a janela inteira e a viewport lógica
+// (VW x VH) acompanha a proporção do aparelho — sem barras pretas.
+const canvas = document.getElementById("g");
+const ctx = canvas.getContext("2d");
+let RS = 1;  // escala de renderização (nitidez em telas de alta densidade)
+let K = 1;   // unidades de jogo -> pixels do device
+
+function novaSuperficieEm(largUnid, altUnid) {
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(largUnid * K));
+  c.height = Math.max(1, Math.round(altUnid * K));
+  const g = c.getContext("2d");
+  g.setTransform(K, 0, 0, K, 0, 0);
+  return { canvas: c, ctx: g, larg: largUnid, alt: altUnid };
+}
+
+let mundo = null; // superfície do mundo (mesma ideia do pygame)
+
+function ajustarTela() {
+  const iw = Math.max(320, window.innerWidth);
+  const ih = Math.max(240, window.innerHeight);
+  const proporcao = iw / ih;
+  VW = clamp(600 * proporcao, 640, 1700);
+  VH = VW / proporcao;
+  RS = clamp(Math.min(window.devicePixelRatio || 1, 2400 / iw, 1350 / ih), 0.75, 2);
+  canvas.width = Math.round(iw * RS);
+  canvas.height = Math.round(ih * RS);
+  K = canvas.width / VW; // escala uniforme (VW/VH = proporção da janela)
+  ctx.setTransform(K, 0, 0, K, 0, 0);
+  mundo = novaSuperficieEm(VW, VH);
+  if (jogo) jogo.ceu = jogo.criarCeu();
+}
+
+// ---------------------------- DESENHO BÁSICO ------------------------------
+function circulo(g, x, y, r) { g.beginPath(); g.arc(x, y, r, 0, TAU); }
+function elipse(g, cx, cy, rx, ry) { g.beginPath(); g.ellipse(cx, cy, Math.max(0.1, rx), Math.max(0.1, ry), 0, 0, TAU); }
+function elipseRet(g, x, y, w, h) { elipse(g, x + w / 2, y + h / 2, w / 2, h / 2); }
+function poligono(g, pts, cor) {
+  g.fillStyle = cor;
+  g.beginPath();
+  g.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) g.lineTo(pts[i][0], pts[i][1]);
+  g.closePath();
+  g.fill();
+}
+function rrect(g, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+// fontes: {t, b} — mesma hierarquia do original
+const FONTE_TITULO = { t: 52, b: true };
+const FONTE_GRANDE = { t: 30, b: true };
+const FONTE_MEDIA = { t: 22, b: true };
+const FONTE_PEQUENA = { t: 17, b: false };
+
+function aplicaFonte(g, f) {
+  g.font = (f.b ? "bold " : "") + f.t + "px Arial, Helvetica, sans-serif";
+}
+
+function desenharTexto(g, f, texto, cor, x, y, centroH, centroV, sombra) {
+  if (centroH === undefined) centroH = true;
+  if (centroV === undefined) centroV = false;
+  if (sombra === undefined) sombra = true;
+  aplicaFonte(g, f);
+  g.textAlign = centroH ? "center" : "left";
+  g.textBaseline = centroV ? "middle" : "top";
+  if (sombra) {
+    g.fillStyle = "rgb(0,0,0)";
+    g.fillText(texto, x + 2, y + 2);
+  }
+  g.fillStyle = cor;
+  g.fillText(texto, x, y);
+}
+
+function desenharPinguim(g, x, y, larg, alt, direcao, anim, noChao, vx) {
+  x = Math.round(x); y = Math.round(y);
+  const cx = x + larg / 2.0;
+  const andando = noChao && Math.abs(vx) > 30;
+  const passo = andando ? Math.sin(anim * 12.0) : 0.0;
+
+  // pés
+  const peY = y + alt - 5;
+  g.fillStyle = LARANJA;
+  if (noChao) {
+    elipseRet(g, cx - 9 + passo * 4 - 7, peY - 3, 14, 7); g.fill();
+    elipseRet(g, cx + 9 - passo * 4 - 7, peY - 3, 14, 7); g.fill();
+  } else {
+    elipseRet(g, cx - 15, peY - 8, 14, 7); g.fill();
+    elipseRet(g, cx + 1, peY - 10, 14, 7); g.fill();
+  }
+
+  // corpo
+  g.fillStyle = PRETO;
+  elipseRet(g, x + 2, y + 3, larg - 4, alt - 8); g.fill();
+
+  // asa
+  const ax = cx - direcao * (larg / 2.0 - 5);
+  const ay = noChao ? (y + 17) : (y + 11);
+  g.fillStyle = PRETO_SUAVE;
+  elipseRet(g, ax - 5, ay, 10, 20); g.fill();
+  g.strokeStyle = "rgb(74,84,110)"; g.lineWidth = 1;
+  elipseRet(g, ax - 5, ay, 10, 20); g.stroke();
+
+  // barriga branca
+  g.fillStyle = BRANCO;
+  elipseRet(g, x + 7 + direcao * 2, y + 15, larg - 14, alt - 22); g.fill();
+
+  // olho
+  const olhoX = cx + direcao * 7, olhoY = y + 12;
+  g.fillStyle = BRANCO; circulo(g, olhoX, olhoY, 5); g.fill();
+  g.fillStyle = PRETO; circulo(g, olhoX + direcao * 2, olhoY, 2); g.fill();
+
+  // bico
+  const bicoX = cx + direcao * (larg / 2.0 - 4);
+  poligono(g, [[bicoX, y + 11], [bicoX + direcao * 9, y + 15], [bicoX, y + 19]], LARANJA);
+}
+
+function desenharCabeca(g, cx, cy, r) {
+  g.fillStyle = PRETO; circulo(g, cx, cy, r); g.fill();
+  g.fillStyle = BRANCO;
+  elipseRet(g, cx - Math.floor(r * 0.62), cy - Math.floor(r * 0.1), Math.floor(r * 1.24), Math.floor(r * 0.95));
+  g.fill();
+  g.fillStyle = PRETO;
+  circulo(g, cx - (r >> 1), cy - Math.floor(r / 3), 2); g.fill();
+  circulo(g, cx + (r >> 1), cy - Math.floor(r / 3), 2); g.fill();
+  poligono(g, [[cx - 3, cy + 1], [cx + 3, cy + 1], [cx, cy + 7]], LARANJA);
+}
+
+function desenharIconePao(g, cx, cy) {
+  g.fillStyle = CASCA; elipseRet(g, cx - 11, cy - 7, 22, 14); g.fill();
+  g.fillStyle = PAO_COR; elipseRet(g, cx - 8, cy - 5, 16, 9); g.fill();
+}// ------------------------------- PARTÍCULAS -------------------------------
+class Particula {
+  constructor(x, y, vx, vy, vida, cor, raio, gravidade) {
+    this.x = x; this.y = y; this.vx = vx; this.vy = vy;
+    this.vidaMax = vida; this.vida = vida; this.cor = cor; this.raio = raio;
+    this.gravidade = gravidade || 0.0;
+  }
+  get morreu() { return this.vida <= 0; }
+  atualizar(dt) {
+    this.vy += this.gravidade * dt;
+    this.x += this.vx * dt; this.y += this.vy * dt;
+    this.vida -= dt;
+  }
+  desenhar(g, ox, oy) {
+    const prog = Math.max(0.0, this.vida / this.vidaMax);
+    const r = Math.max(1, this.raio * prog);
+    g.fillStyle = this.cor;
+    circulo(g, this.x - ox, this.y - oy, r); g.fill();
+  }
+}
+
+// ------------------------------- EXPLOSÃO ---------------------------------
+class Explosao {
+  constructor(x, y, jogo) {
+    this.x = x; this.y = y; this.jogo = jogo;
+    this.t = 0.0; this.dur = 0.5; this.raio = RAIO_EXPLOSAO;
+    this.jaDanificou = false;
+    const cores = ["rgb(255,210,90)", "rgb(255,140,40)", "rgb(255,84,40)", "rgb(130,130,140)"];
+    for (let i = 0; i < 26; i++) {
+      const ang = Math.random() * TAU;
+      const vel = 80 + Math.random() * 220;
+      jogo.particulas.push(new Particula(
+        x, y, Math.cos(ang) * vel, Math.sin(ang) * vel,
+        0.25 + Math.random() * 0.35,
+        cores[(Math.random() * cores.length) | 0],
+        2 + Math.random() * 3, 260));
+    }
+  }
+  get morreu() { return this.t >= this.dur; }
+  atualizar(dt) {
+    this.t += dt;
+    if (!this.jaDanificou && this.t > 0.06) {
+      this.jaDanificou = true;
+      const p = this.jogo.jogador;
+      const dist = Math.hypot(p.centro[0] - this.x, p.centro[1] - this.y);
+      if (dist < this.raio * 0.85) this.jogo.perderVida(this.x, this.y);
+    }
+  }
+  desenhar(g, ox, oy) {
+    const prog = Math.min(1.0, this.t / this.dur);
+    const raio = Math.max(2, this.raio * (0.35 + 0.65 * Math.sqrt(prog)));
+    const alpha = 230 * (1.0 - prog) / 255;
+    const cx = this.x - ox, cy = this.y - oy;
+    g.save();
+    g.globalAlpha = alpha;
+    g.fillStyle = "rgb(255,120,30)"; circulo(g, cx, cy, raio); g.fill();
+    g.fillStyle = "rgb(255,200,60)"; circulo(g, cx, cy, raio * 0.66); g.fill();
+    g.fillStyle = "rgb(255,255,235)"; circulo(g, cx, cy, raio * 0.33); g.fill();
+    g.restore();
+  }
+}
+
+// ------------------------------- PLATAFORMAS -------------------------------
+class Plataforma {
+  constructor(x, y, w, h, estilo) {
+    this.x = x; this.y = y; this.w = w; this.h = h;
+    this.right = x + w; this.bottom = y + h;
+    this.estilo = estilo || "gelo";
+  }
+  collidepoint(px, py) {
+    return px >= this.x && px < this.right && py >= this.y && py < this.bottom;
+  }
+  desenhar(g, ox, oy) {
+    const x = this.x - ox, y = this.y - oy;
+    if (this.estilo === "chao") {
+      g.fillStyle = GELO_ESCURO; g.fillRect(x, y, this.w, this.h);
+      g.fillStyle = BRANCO; g.fillRect(x, y, this.w, 9);        // capa de neve
+      g.fillStyle = GELO; g.fillRect(x, y + 9, this.w, 6);
+      g.strokeStyle = "rgb(70,112,145)"; g.lineWidth = 2;       // rachaduras
+      for (let dx = 30; dx < this.w; dx += 90) {
+        g.beginPath();
+        g.moveTo(x + dx, y + 20);
+        g.lineTo(x + dx + 24, y + 34);
+        g.stroke();
+      }
+    } else {
+      g.fillStyle = GELO; rrect(g, x, y, this.w, this.h, 6); g.fill();
+      g.fillStyle = GELO_CLARO; rrect(g, x + 3, y + 2, this.w - 6, 5, 3); g.fill();
+      g.strokeStyle = GELO_ESCURO; g.lineWidth = 2;
+      rrect(g, x + 1, y + 1, this.w - 2, this.h - 2, 6); g.stroke();
+    }
+  }
+}
+
+// ---------------------------------- PÃO ------------------------------------
+class Pao {
+  constructor(x, y) { this.x = x; this.y = y; this.tempo = Math.random() * 6.28; }
+  atualizar(dt) { this.tempo += dt; }
+  desenhar(g, ox, oy) {
+    const x = this.x - ox;
+    const y = this.y + Math.sin(this.tempo * 2.4) * 3 - oy;
+    // brilho pulsante
+    const raio = 20 + Math.sin(this.tempo * 3.0) * 2;
+    g.save();
+    g.globalAlpha = 42 / 255;
+    g.fillStyle = "rgb(255,222,120)";
+    circulo(g, x, y, raio); g.fill();
+    g.restore();
+    // a barra de pão
+    g.fillStyle = CASCA; elipse(g, x, y, 15, 9); g.fill();
+    g.fillStyle = PAO_COR; elipse(g, x, y, 12, 6); g.fill();
+    g.strokeStyle = CASCA_ESCURA; g.lineWidth = 2;
+    for (const dx of [-6, 0, 6]) {
+      g.beginPath();
+      g.moveTo(x + dx - 3, y - 5);
+      g.lineTo(x + dx + 3, y - 1);
+      g.stroke();
+    }
+  }
+}
+
+// --------------------------------- MISSIL ----------------------------------
+class Missil {
+  constructor(x, y, ang, velocidade, giro, jogo) {
+    this.x = x; this.y = y; this.ang = ang;
+    this.velocidade = velocidade;
+    this.giro = giro;               // capacidade de curva (rad/s)
+    this.vida = 8.0;
+    this.jogo = jogo;
+    this.timerRastro = 0.0;
+    this.remover = false;
+  }
+  atualizar(dt) {
+    this.vida -= dt;
+
+    // persegue o jogador com capacidade de curva limitada
+    const alvo = this.jogo.jogador.centro;
+    const desejado = Math.atan2(alvo[1] - this.y, alvo[0] - this.x);
+    let dif = (desejado - this.ang + Math.PI) % TAU;
+    if (dif < 0) dif += TAU;
+    dif -= Math.PI;
+    const giroMax = this.giro * dt;
+    this.ang += clamp(dif, -giroMax, giroMax);
+    const cosA = Math.cos(this.ang), sinA = Math.sin(this.ang);
+    this.x += cosA * this.velocidade * dt;
+    this.y += sinA * this.velocidade * dt;
+
+    // rastro de fogo e fumaça
+    this.timerRastro -= dt;
+    if (this.timerRastro <= 0) {
+      this.timerRastro = 0.025;
+      const tx = this.x - cosA * 14, ty = this.y - sinA * 14;
+      this.jogo.particulas.push(new Particula(
+        tx, ty, Math.random() * 48 - 24, Math.random() * 48 - 24,
+        0.12 + Math.random() * 0.16,
+        "rgb(255," + (120 + ((Math.random() * 91) | 0)) + ",40)",
+        2 + Math.random() * 2));
+      if (Math.random() < 0.5) {
+        this.jogo.particulas.push(new Particula(
+          tx, ty, Math.random() * 28 - 14, -30 + Math.random() * 24,
+          0.3 + Math.random() * 0.25, "rgb(120,124,134)",
+          3 + Math.random() * 3));
+      }
+    }
+
+    // colisões: jogador, plataformas, tempo limite, fora do mapa
+    const nx = this.x + cosA * 16, ny = this.y + sinA * 16;
+    const p = this.jogo.jogador;
+    if (Math.hypot(nx - p.centro[0], ny - p.centro[1]) < 24) { this.explodir(); return; }
+    for (const plat of this.jogo.plataformas) {
+      if (plat.collidepoint(nx, ny)) { this.explodir(); return; }
+    }
+    if (this.vida <= 0 || this.x < -200 || this.x > MUNDO_LARG + 200
+        || this.y > MUNDO_ALT + 200 || this.y < -240) {
+      this.explodir();
+    }
+  }
+  explodir() {
+    if (this.remover) return;
+    this.remover = true;
+    this.jogo.explodir(this.x, this.y);
+  }
+  desenhar(g, ox, oy) {
+    const cosA = Math.cos(this.ang), sinA = Math.sin(this.ang);
+    const bx = this.x - ox, by = this.y - oy;
+    const pt = (lx, ly) => [bx + lx * cosA - ly * sinA, by + lx * sinA + ly * cosA];
+    const poly = (pts, cor) => {
+      g.fillStyle = cor;
+      g.beginPath();
+      const a = pt(pts[0][0], pts[0][1]);
+      g.moveTo(a[0], a[1]);
+      for (let i = 1; i < pts.length; i++) {
+        const b = pt(pts[i][0], pts[i][1]);
+        g.lineTo(b[0], b[1]);
+      }
+      g.closePath();
+      g.fill();
+    };
+    // chama do motor
+    const flick = 5 + Math.random() * 8;
+    poly([[-12, -4], [-12, 4], [-14 - flick, 0]], "rgb(255,140,30)");
+    poly([[-12, -2], [-12, 2], [-13 - flick * 0.5, 0]], "rgb(255,232,130)");
+    // corpo
+    poly([[-12, -5], [8, -5], [8, 5], [-12, 5]], PRATA);
+    // nariz
+    poly([[8, -5], [17, 0], [8, 5]], VERMELHO);
+    // asas
+    poly([[-6, -5], [-11, -11], [-12, -4]], VERMELHO_ESCURO);
+    poly([[-6, 5], [-11, 11], [-12, 4]], VERMELHO_ESCURO);
+    // janela
+    const j = pt(0, 0);
+    g.fillStyle = AZUL_JANELA; circulo(g, j[0], j[1], 3); g.fill();
+  }
+}
+
+// ------------------------- ENTRADA ANALÓGICA (STICK) -----------------------
+// Stick virtual: toque e arraste na metade esquerda da tela. O vetor do
+// stick indica apenas a direção (movimento horizontal e direção do dash);
+// o pulo tem botão próprio.
+const stick = { id: null, ax: 0, ay: 0, x: 0, y: 0, mag: 0 };
+const STICK_MAX = 70;    // deslocamento máximo da alavanca (unidades de jogo)
+const STICK_DEAD = 0.22; // zona morta
+
+// Teclas do teclado (desktop): booleanos de movimento.
+const teclas = { esq: false, dir: false, cima: false, baixo: false };
+
+// Eixos combinados: stick analógico tem prioridade sobre o teclado.
+function eixos() {
+  let x = (teclas.dir ? 1 : 0) - (teclas.esq ? 1 : 0);
+  let y = (teclas.baixo ? 1 : 0) - (teclas.cima ? 1 : 0);
+  if (stick.id !== null) {
+    if (Math.abs(stick.x) > STICK_DEAD) x = stick.x;
+    if (Math.abs(stick.y) > STICK_DEAD) y = stick.y;
+  }
+  return [x, y];
+}
+
+function stickAtualizar(x, y) {
+  const dx = x - stick.ax, dy = y - stick.ay;
+  const hyp = Math.hypot(dx, dy);
+  stick.x = clamp(dx / STICK_MAX, -1, 1);
+  stick.y = clamp(dy / STICK_MAX, -1, 1);
+  stick.mag = Math.min(1, hyp / STICK_MAX);
+}
+
+function stickSoltar() {
+  stick.id = null; stick.x = 0; stick.y = 0; stick.mag = 0;
+}
+
+// --------------------------------- JOGADOR ---------------------------------
+class Jogador {
+  constructor(x, y) {
+    this.x = x; this.y = y;
+    this.vx = 0.0; this.vy = 0.0;
+    this.direcao = 1;
+    this.noChao = false;
+    this.coyote = 0.0;
+    this.buffer = 0.0;
+    this.pulosUsados = 0;
+    this.dashT = 0.0;
+    this.dashRecarga = 0.0;
+    this.dashVx = 0.0; this.dashVy = 0.0;
+    this.invincivel = 0.0;
+    this.anim = 0.0;
+    this.morto = false;
+    this.rect = { x: Math.round(x), y: Math.round(y), w: JOGADOR_LARG, h: JOGADOR_ALT };
+  }
+  get centro() { return [this.x + JOGADOR_LARG / 2.0, this.y + JOGADOR_ALT / 2.0]; }
+  registrarPulo() { this.buffer = TEMPO_BUFFER; }
+  cortarPulo() { if (this.vy < -CORTE_PULO) this.vy = -CORTE_PULO; }
+
+  iniciarDash(jogo) {
+    if (this.morto || this.dashT > 0 || this.dashRecarga > 0) return false;
+    let [dx, dy] = eixos();
+    const mag = Math.hypot(dx, dy);
+    if (mag < 0.2) { dx = this.direcao; dy = 0.0; } // sem direção: dash para a frente
+    else { dx /= mag; dy /= mag; }
+    const velAtual = Math.hypot(this.vx, this.vy);
+    const velocidade = clamp(velAtual + velAtual / 2.0, DASH_MIN, DASH_MAX);
+    this.dashVx = dx * velocidade; this.dashVy = dy * velocidade;
+    this.dashT = DASH_DUR;
+    this.dashRecarga = DASH_RECARGA;
+    if (dx !== 0.0) this.direcao = dx > 0 ? 1 : -1;
+    tocar("dash");
+    if (jogo) {
+      for (let i = 0; i < 8; i++) {           // rajada de vento na saída
+        const ang = Math.random() * TAU;
+        const vel = 40 + Math.random() * 80;
+        jogo.particulas.push(new Particula(
+          this.centro[0], this.centro[1],
+          Math.cos(ang) * vel - this.dashVx * 0.3,
+          Math.sin(ang) * vel - this.dashVy * 0.3,
+          0.15 + Math.random() * 0.15, "rgb(170,226,250)",
+          2 + Math.random() * 2));
+      }
+    }
+    return true;
+  }
+
+  atualizar(dt, jogo) {
+    this.anim += dt;
+    this.invincivel = Math.max(0.0, this.invincivel - dt);
+    this.dashRecarga = Math.max(0.0, this.dashRecarga - dt);
+    this.buffer = Math.max(0.0, this.buffer - dt);
+    const plataformas = jogo.plataformas;
+
+    if (this.dashT > 0) {
+      // --- dash: direção fixa; gravidade e input suspensos ---
+      this.dashT = Math.max(0.0, this.dashT - dt);
+      this.vx = this.dashVx; this.vy = this.dashVy;
+      if (this.dashT <= 0.0) { this.dashVx = 0.0; this.dashVy = 0.0; }
+      jogo.particulas.push(new Particula(
+        this.centro[0] + (Math.random() * 12 - 6),
+        this.centro[1] + (Math.random() * 12 - 6),
+        Math.random() * 50 - 25, Math.random() * 50 - 25,
+        0.12 + Math.random() * 0.16, "rgb(170,226,250)",
+        2 + Math.random() * 2));
+    } else {
+      // --- movimento horizontal analógico ---
+      const [ex] = eixos();
+      if (ex !== 0) {
+        const alvo = ex * VEL_MOV;
+        if (this.vx < alvo) this.vx = Math.min(alvo, this.vx + ACEL_MOV * dt);
+        else this.vx = Math.max(alvo, this.vx - ACEL_MOV * dt);
+        this.direcao = ex > 0 ? 1 : -1;
+      } else if (this.vx > 0) {
+        this.vx = Math.max(0.0, this.vx - ATRITO * dt);
+      } else if (this.vx < 0) {
+        this.vx = Math.min(0.0, this.vx + ATRITO * dt);
+      }
+
+      // --- pulo (com buffer e coyote time) ---
+      if (this.buffer > 0 && (this.noChao || this.coyote > 0)) {
+        this.vy = -IMPULSO_PULO;
+        this.pulosUsados = 1;
+        this.buffer = 0.0;
+        this.coyote = 0.0;
+        this.noChao = false;
+        tocar("pulo");
+        for (let i = 0; i < 6; i++) {
+          jogo.particulas.push(new Particula(
+            this.x + 4 + Math.random() * (JOGADOR_LARG - 8),
+            this.y + JOGADOR_ALT - 2,
+            Math.random() * 120 - 60, Math.random() * 40 - 30,
+            0.2 + Math.random() * 0.2, "rgb(226,236,244)",
+            2 + Math.random() * 2, 300));
+        }
+      } else if (this.buffer > 0 && !this.noChao && this.pulosUsados < 2) {
+        // double jump: metade da força do primeiro pulo
+        this.vy = -IMPULSO_PULO * DOUBLE_JUMP_MULT;
+        this.pulosUsados = 2;
+        this.buffer = 0.0;
+        tocar("pulo");
+        for (let i = 0; i < 8; i++) {
+          const ang = Math.random() * TAU;
+          const vel = 40 + Math.random() * 60;
+          jogo.particulas.push(new Particula(
+            this.centro[0], this.y + JOGADOR_ALT - 4,
+            Math.cos(ang) * vel, Math.sin(ang) * vel * 0.6 + 40,
+            0.2 + Math.random() * 0.15, "rgb(200,232,250)",
+            2 + Math.random() * 2));
+        }
+      }
+
+      // --- gravidade ---
+      this.vy = Math.min(900.0, this.vy + GRAVIDADE * dt);
+    }
+
+    // --- integração e colisão (plataformas só bloqueiam queda) ---
+    const inferiorAntes = this.y + JOGADOR_ALT;
+    this.x = clamp(this.x + this.vx * dt, 0, MUNDO_LARG - JOGADOR_LARG);
+    this.y += this.vy * dt;
+
+    this.noChao = false;
+    if (this.vy >= 0) {
+      for (const plat of plataformas) {
+        if (this.x + JOGADOR_LARG > plat.x && this.x < plat.right
+            && inferiorAntes <= plat.y + 10
+            && this.y + JOGADOR_ALT >= plat.y) {
+          if (this.vy > 420) {
+            for (let i = 0; i < 5; i++) {
+              jogo.particulas.push(new Particula(
+                this.x + 2 + Math.random() * (JOGADOR_LARG - 4),
+                plat.y - 2,
+                Math.random() * 100 - 50, -20 + Math.random() * 20,
+                0.15 + Math.random() * 0.15, "rgb(226,236,244)",
+                2 + Math.random(), 250));
+            }
+          }
+          this.y = plat.y - JOGADOR_ALT;
+          this.vy = 0.0;
+          this.noChao = true;
+          this.pulosUsados = 0;
+          break;
+        }
+      }
+    }
+
+    // --- coyote time ---
+    if (this.noChao) this.coyote = TEMPO_COYOTE;
+    else this.coyote = Math.max(0.0, this.coyote - dt);
+
+    this.rect.x = Math.round(this.x);
+    this.rect.y = Math.round(this.y);
+  }
+}// ---------------------------------- JOGO -----------------------------------
+class Jogo {
+  constructor() {
+    this.recorde = this.carregarRecorde();
+    this.neve = [];
+    for (let i = 0; i < 70; i++) {
+      this.neve.push({
+        x: Math.random() * VW,
+        y: Math.random() * VH,
+        v: 28 + Math.random() * 57,
+        der: 6 + Math.random() * 16,
+        fase: Math.random() * TAU,
+        r: [1, 1, 2][(Math.random() * 3) | 0],
+      });
+    }
+    this.estado = "menu";
+    this.tempo = 0.0;
+    this.tempoReal = 0.0;
+    this.camX = 0.0;
+    this.camY = 0.0;
+    this.ceu = null;
+    this.reiniciar();
+  }
+
+  // ---------------------------- persistência ----------------------------
+  carregarRecorde() {
+    try {
+      const v = localStorage.getItem("recorde_pinguim");
+      return v ? (parseInt(v, 10) || 0) : 0;
+    } catch (e) { return 0; }
+  }
+  salvarRecorde() {
+    if (this.pontos > this.recorde) {
+      this.recorde = this.pontos;
+      try { localStorage.setItem("recorde_pinguim", String(this.recorde)); } catch (e) {}
+    }
+  }
+
+  // ------------------------------- cenário ------------------------------
+  criarCeu() {
+    const s = novaSuperficieEm(VW, VH);
+    const g = s.ctx;
+    // gradiente do céu (topo escuro → base azulada)
+    const grad = g.createLinearGradient(0, 0, 0, VH);
+    grad.addColorStop(0, "rgb(7,14,38)");
+    grad.addColorStop(1, "rgb(44,76,116)");
+    g.fillStyle = grad;
+    g.fillRect(0, 0, VW, VH);
+    // estrelas
+    for (let i = 0; i < 70; i++) {
+      const x = Math.random() * VW;
+      const y = Math.random() * VH * 0.6;
+      const brilho = 140 + ((Math.random() * 96) | 0);
+      g.fillStyle = "rgb(" + brilho + "," + brilho + "," + Math.min(255, brilho + 20) + ")";
+      circulo(g, x, y, [1, 1, 2][(Math.random() * 3) | 0]); g.fill();
+    }
+    // aurora boreal
+    const faixas = [[0, "rgb(70,210,150)", VH * 0.183], [1, "rgb(110,170,235)", VH * 0.283]];
+    for (const [faixa, cor, altBase] of faixas) {
+      g.save();
+      g.globalAlpha = 46 / 255;
+      g.strokeStyle = cor;
+      g.lineWidth = 30;
+      g.lineJoin = "round";
+      g.beginPath();
+      for (let x = 0; x <= VW; x += 24) {
+        const y = altBase + Math.sin(x / 140.0 + faixa * 2.1) * 26;
+        if (x === 0) g.moveTo(x, y); else g.lineTo(x, y);
+      }
+      g.stroke();
+      g.restore();
+    }
+    // lua
+    const luaX = VW - 70, luaY = VH * 0.15;
+    g.save();
+    g.globalAlpha = 26 / 255;
+    g.fillStyle = "rgb(240,240,210)";
+    circulo(g, luaX, luaY, 62); g.fill();
+    g.restore();
+    g.fillStyle = "rgb(238,238,214)"; circulo(g, luaX, luaY, 34); g.fill();
+    g.fillStyle = "rgb(214,214,196)";
+    circulo(g, luaX - 12, luaY - 10, 7); g.fill();
+    circulo(g, luaX + 12, luaY + 12, 5); g.fill();
+    // icebergs ao fundo (proporcionais à viewport)
+    poligono(g, [[-40, VH], [VW * 0.17, VH * 0.70], [VW * 0.38, VH]], "rgb(206,228,242)");
+    poligono(g, [[VW * 0.20, VH], [VW * 0.48, VH * 0.62], [VW * 0.78, VH]], "rgb(186,212,232)");
+    poligono(g, [[VW * 0.62, VH], [VW * 0.87, VH * 0.68], [VW * 1.09, VH]], "rgb(206,228,242)");
+    return s;
+  }
+
+  // ------------------------------ reinício ------------------------------
+  reiniciar() {
+    this.plataformas = [
+      new Plataforma(0, MUNDO_ALT - 44, MUNDO_LARG, 44, "chao"),
+      // nível 1 (y = 930)
+      new Plataforma(60, 930, 200, 18),
+      new Plataforma(330, 930, 180, 18),
+      new Plataforma(700, 930, 240, 18),          // plataforma inicial
+      new Plataforma(1010, 930, 190, 18),
+      new Plataforma(1290, 930, 200, 18),
+      new Plataforma(1560, 930, 180, 18),
+      // nível 2 (y = 800)
+      new Plataforma(170, 800, 190, 18),
+      new Plataforma(460, 800, 200, 18),
+      new Plataforma(760, 800, 180, 18),
+      new Plataforma(1050, 800, 200, 18),
+      new Plataforma(1350, 800, 190, 18),
+      new Plataforma(1620, 800, 150, 18),
+      // nível 3 (y = 670)
+      new Plataforma(60, 670, 180, 18),
+      new Plataforma(350, 670, 200, 18),
+      new Plataforma(650, 670, 190, 18),
+      new Plataforma(950, 670, 200, 18),
+      new Plataforma(1270, 670, 180, 18),
+      new Plataforma(1550, 670, 190, 18),
+      // nível 4 (y = 540)
+      new Plataforma(200, 540, 200, 18),
+      new Plataforma(510, 540, 180, 18),
+      new Plataforma(810, 540, 200, 18),
+      new Plataforma(1130, 540, 190, 18),
+      new Plataforma(1430, 540, 200, 18),
+      // nível 5 (y = 410)
+      new Plataforma(80, 410, 190, 18),
+      new Plataforma(390, 410, 200, 18),
+      new Plataforma(710, 410, 180, 18),
+      new Plataforma(1030, 410, 200, 18),
+      new Plataforma(1370, 410, 190, 18),
+      new Plataforma(1640, 410, 140, 18),
+      // nível 6 (y = 280)
+      new Plataforma(250, 280, 200, 18),
+      new Plataforma(590, 280, 190, 18),
+      new Plataforma(930, 280, 200, 18),
+      new Plataforma(1290, 280, 190, 18),
+    ];
+    // o pinguim nasce no centro da plataforma inicial
+    const spawn = this.plataformas[3];
+    this.jogador = new Jogador(spawn.x + spawn.w / 2 - JOGADOR_LARG / 2,
+                               spawn.y - JOGADOR_ALT);
+    this.paes = [];
+    this.timerPao = 0.0;
+    this.misseis = [];
+    this.avisos = [];
+    this.explosoes = [];
+    this.particulas = [];
+    this.textosFlutuantes = [];
+    this.anuncios = [];
+    this.fase = 1;
+    this.paesColetados = 0;
+    this.paesTotal = 0;
+    this.pontos = 0;
+    this.vidas = VIDAS_INICIAIS;
+    this.tempoSurvivido = 0.0;
+    this.timerMissil = 1.6;
+    this.tremorT = 0.0;
+    this.tremorDur = 1.0;
+    this.tremorForca = 0;
+    for (let i = 0; i < PAES_ATIVOS; i++) this.novoPao();
+    this.centralizarCamera();
+  }
+
+  centralizarCamera() {
+    const c = this.jogador.centro;
+    this.camX = clamp(c[0] - VW / 2.0, 0, MUNDO_LARG - VW);
+    this.camY = clamp(c[1] - VH / 2.0 - 30, 0, MUNDO_ALT - VH);
+  }
+
+  atualizarCamera(dt) {
+    const c = this.jogador.centro;
+    const alvoX = clamp(c[0] - VW / 2.0, 0, MUNDO_LARG - VW);
+    const alvoY = clamp(c[1] - VH / 2.0 - 30, 0, MUNDO_ALT - VH);
+    const k = Math.min(1.0, CAM_SUAVIZEZ * dt);
+    this.camX += (alvoX - this.camX) * k;
+    this.camY += (alvoY - this.camY) * k;
+  }
+
+  novoPao() {
+    const c = this.jogador.centro;
+    for (let tentativa = 0; tentativa < 40; tentativa++) {
+      const plat = this.plataformas[(Math.random() * this.plataformas.length) | 0];
+      const x = plat.x + 24 + Math.random() * (plat.w - 48);
+      const y = plat.y - 16;
+      if (Math.hypot(x - c[0], y - c[1]) > 120) {
+        this.paes.push(new Pao(x, y));
+        return;
+      }
+    }
+    this.paes.push(new Pao(MUNDO_LARG / 2, MUNDO_ALT - 200));
+  }
+
+  // ---------------------------- dificuldade -----------------------------
+  metaPaes() { return META_PAES[this.fase - 1]; }
+  intervaloMissil() { return 2.6 - 0.65 * (this.fase - 1); }
+  velocidadeMissil() { return 150.0 + 58.0 * (this.fase - 1); }
+  giroMissil() { return 1.5 + 0.7 * (this.fase - 1); }
+  maxMisseis() { return 3 + this.fase; }
+
+  agendarMissil() {
+    const c = this.jogador.centro;
+    const px = c[0], py = c[1];
+    const lado = ["esquerda", "direita", "topo"][(Math.random() * 3) | 0];
+    let x, y;
+    if (lado === "esquerda") {
+      x = this.camX - 26.0;
+      y = clamp(py + (Math.random() * 260 - 130), this.camY + 50, this.camY + VH - 70);
+    } else if (lado === "direita") {
+      x = this.camX + VW + 26.0;
+      y = clamp(py + (Math.random() * 260 - 130), this.camY + 50, this.camY + VH - 70);
+    } else {
+      x = clamp(px + (Math.random() * 360 - 180), this.camX + 60, this.camX + VW - 60);
+      y = this.camY - 26.0;
+    }
+    this.avisos.push({ x, y, t: 0.6 });
+  }
+
+  // ------------------------------ utilidades ----------------------------
+  anunciar(texto) { this.anuncios.push({ texto, t: 0.0, dur: 1.6 }); }
+
+  textoFlutuante(x, y, texto, cor) {
+    this.textosFlutuantes.push({ x, y, texto, cor, t: 0.0, dur: 0.9 });
+  }
+
+  tremor(dur, forca) {
+    if (dur > this.tremorT) {
+      this.tremorT = dur;
+      this.tremorDur = dur;
+      this.tremorForca = forca;
+    }
+  }
+
+  explodir(x, y) {
+    this.explosoes.push(new Explosao(x, y, this));
+    this.tremor(0.3, 8);
+    tocar("explosao");
+  }
+
+  perderVida(origemX, origemY) {
+    const p = this.jogador;
+    if (p.invincivel > 0 || p.morto || this.estado !== "jogando") return;
+    this.vidas -= 1;
+    p.invincivel = INVENCIBILIDADE;
+    const direcao = p.centro[0] >= origemX ? 1 : -1;
+    p.vx = 280 * direcao;
+    p.vy = -330;
+    tocar("dano");
+    this.tremor(0.4, 12);
+    for (let i = 0; i < 14; i++) {  // penas voando!
+      const ang = Math.random() * TAU;
+      const vel = 60 + Math.random() * 160;
+      this.particulas.push(new Particula(
+        p.centro[0], p.centro[1], Math.cos(ang) * vel,
+        Math.sin(ang) * vel - 60, 0.4 + Math.random() * 0.5,
+        "rgb(238,240,246)", 2 + Math.random() * 2, 140));
+    }
+    if (this.vidas <= 0) {
+      p.morto = true;
+      this.estado = "fim";
+      this.salvarRecorde();
+    }
+  }
+
+  proximaFase() {
+    this.fase += 1;
+    this.paesColetados = 0;
+    this.paes = [];
+    this.timerPao = 0.0;
+    this.misseis = [];
+    this.avisos = [];
+    this.timerMissil = 1.4;          // pequena trégua ao trocar de fase
+    if (this.vidas < VIDAS_MAX) this.vidas += 1;  // recompensa por concluir a fase
+    for (let i = 0; i < PAES_ATIVOS; i++) this.novoPao();
+    this.anunciar("FASE " + this.fase + "!");
+    tocar("nivel");
+  }  // ------------------------------- update -------------------------------
+  atualizarNeve(dt) {
+    for (const f of this.neve) {
+      f.y += f.v * dt;
+      f.x += Math.sin(this.tempo * 0.9 + f.fase) * f.der * dt;
+      if (f.y > VH + 4) {
+        f.y = -4;
+        f.x = Math.random() * VW;
+      }
+      if (f.x < -4) f.x = VW + 4;
+      else if (f.x > VW + 4) f.x = -4;
+    }
+  }
+
+  atualizarEfeitos(dt) {
+    this.tremorT = Math.max(0.0, this.tremorT - dt);
+    for (const part of this.particulas) part.atualizar(dt);
+    this.particulas = this.particulas.filter(p => !p.morreu);
+    for (const exp of this.explosoes) exp.atualizar(dt);
+    this.explosoes = this.explosoes.filter(e => !e.morreu);
+    for (const a of this.anuncios) a.t += dt;
+    this.anuncios = this.anuncios.filter(a => a.t < a.dur);
+    for (const t of this.textosFlutuantes) {
+      t.t += dt;
+      t.y -= 34 * dt;
+    }
+    this.textosFlutuantes = this.textosFlutuantes.filter(t => t.t < t.dur);
+  }
+
+  atualizar(dt) {
+    this.tempo += dt;
+    this.atualizarNeve(dt);
+    this.atualizarEfeitos(dt);
+    for (const pao of this.paes) pao.atualizar(dt);
+    if (this.estado !== "jogando") return;
+
+    this.tempoSurvivido += dt;
+    this.jogador.atualizar(dt, this);
+    this.atualizarCamera(dt);
+
+    // pães: coleta
+    const c = this.jogador.centro;
+    const cx = c[0], cy = c[1];
+    for (const pao of this.paes.slice()) {
+      if (Math.hypot(pao.x - cx, pao.y - cy) < ALCANCE_PAO) {
+        this.paes.splice(this.paes.indexOf(pao), 1);
+        this.paesColetados += 1;
+        this.paesTotal += 1;
+        this.pontos += 100;
+        tocar("coletar");
+        this.textoFlutuante(pao.x, pao.y - 10, "+100", "rgb(255,230,140)");
+        for (let i = 0; i < 10; i++) {  // migalhas
+          const ang = Math.random() * TAU;
+          const vel = 40 + Math.random() * 120;
+          this.particulas.push(new Particula(
+            pao.x, pao.y, Math.cos(ang) * vel,
+            Math.sin(ang) * vel - 40, 0.25 + Math.random() * 0.3,
+            [PAO_COR, CASCA, CASCA_ESCURA][(Math.random() * 3) | 0],
+            2 + Math.random() * 2, 420));
+        }
+        if (this.paesColetados >= this.metaPaes()) {
+          if (this.fase < FASES) {
+            this.proximaFase();
+            break;
+          }
+          this.estado = "vitoria";
+          this.pontos += 1000;
+          this.salvarRecorde();
+          tocar("vitoria");
+          return;
+        }
+      }
+    }
+    // repõe pães
+    if (this.paes.length < PAES_ATIVOS) {
+      this.timerPao -= dt;
+      if (this.timerPao <= 0) {
+        this.novoPao();
+        this.timerPao = 1.0;
+      }
+    }
+
+    // mísseis: agendar -> avisar -> lançar
+    this.timerMissil -= dt;
+    if (this.timerMissil <= 0 && this.misseis.length < this.maxMisseis()) {
+      this.agendarMissil();
+      this.timerMissil = this.intervaloMissil();
+    }
+    for (const aviso of this.avisos.slice()) {
+      aviso.t -= dt;
+      if (aviso.t <= 0) {
+        this.avisos.splice(this.avisos.indexOf(aviso), 1);
+        const cJog = this.jogador.centro;
+        this.misseis.push(new Missil(
+          aviso.x, aviso.y,
+          Math.atan2(cJog[1] - aviso.y, cJog[0] - aviso.x),
+          this.velocidadeMissil(), this.giroMissil(), this));
+      }
+    }
+    for (const mis of this.misseis.slice()) mis.atualizar(dt);
+    this.misseis = this.misseis.filter(m => !m.remover);
+  }
+
+  // ------------------------------- desenho ------------------------------
+  desenhar() {
+    const m = mundo.ctx;
+    m.drawImage(this.ceu.canvas, 0, 0, VW, VH);
+    // neve ao fundo
+    m.fillStyle = "rgb(235,240,248)";
+    m.beginPath();
+    for (const f of this.neve) {
+      m.moveTo(f.x + f.r, f.y);
+      m.arc(f.x, f.y, f.r, 0, TAU);
+    }
+    m.fill();
+    const ox = this.camX, oy = this.camY;
+    for (const plat of this.plataformas) plat.desenhar(m, ox, oy);
+    for (const pao of this.paes) pao.desenhar(m, ox, oy);
+    for (const part of this.particulas) part.desenhar(m, ox, oy);
+    const piscando = this.jogador.invincivel > 0 && (Math.floor(this.tempo * 12) % 2 === 0);
+    if (!this.jogador.morto && !piscando) {
+      desenharPinguim(m, this.jogador.x - ox, this.jogador.y - oy,
+                      JOGADOR_LARG, JOGADOR_ALT, this.jogador.direcao,
+                      this.jogador.anim, this.jogador.noChao, this.jogador.vx);
+    }
+    for (const mis of this.misseis) mis.desenhar(m, ox, oy);
+    for (const exp of this.explosoes) exp.desenhar(m, ox, oy);
+    this.desenharAvisos(m);
+    for (const t of this.textosFlutuantes) {
+      m.save();
+      m.globalAlpha = Math.max(0, 1 - t.t / t.dur);
+      desenharTexto(m, FONTE_MEDIA, t.texto, t.cor,
+                    Math.round(t.x) - Math.round(ox), Math.round(t.y) - Math.round(oy),
+                    true, true, false);
+      m.restore();
+    }
+    for (const a of this.anuncios) {
+      const prog = a.t / a.dur;
+      m.save();
+      m.globalAlpha = Math.min(1.0, (1 - prog) * 2);
+      desenharTexto(m, FONTE_GRANDE, a.texto, "rgb(255,235,130)",
+                    VW / 2, Math.round(150 - prog * 24), true, false, true);
+      m.restore();
+    }
+
+    // tremor de câmera
+    let offx = 0, offy = 0;
+    if (this.tremorT > 0) {
+      const fator = this.tremorT / Math.max(0.001, this.tremorDur);
+      offx = Math.round((Math.random() * 2 - 1) * this.tremorForca * fator);
+      offy = Math.round((Math.random() * 2 - 1) * this.tremorForca * fator);
+    }
+
+    ctx.fillStyle = PRETO;
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.drawImage(mundo.canvas, offx, offy, VW, VH);
+    this.desenharHud();
+    if (this.estado === "menu") this.desenharMenu();
+    else if (this.estado === "pausa") this.desenharPausa();
+    else if (this.estado === "fim") this.desenharFim();
+    else if (this.estado === "vitoria") this.desenharVitoria();
+    this.desenharControles();
+  }
+
+  desenharAvisos(g) {
+    const pulso = 0.55 + 0.45 * Math.sin(this.tempo * 16);
+    g.save();
+    g.globalAlpha = pulso;
+    for (const aviso of this.avisos) {
+      // aviso preso à borda da tela
+      const bx = clamp(aviso.x - this.camX, 16, VW - 16);
+      const by = clamp(aviso.y - this.camY, 16, VH - 16);
+      desenharTexto(g, FONTE_GRANDE, "!", "rgb(255,70,60)", bx, by, true, true, false);
+    }
+    g.restore();
+  }
+
+  desenharHud() {
+    desenharIconePao(ctx, 26, 26);
+    desenharTexto(ctx, FONTE_MEDIA,
+                  this.paesColetados + "/" + this.metaPaes(),
+                  BRANCO, 44, 26, false, true);
+    desenharTexto(ctx, FONTE_PEQUENA,
+                  "Pontos: " + this.pontos + "    Recorde: " + this.recorde,
+                  "rgb(188,204,220)", 16, 48, false);
+    desenharTexto(ctx, FONTE_PEQUENA,
+                  "FASE " + this.fase + "/" + FASES,
+                  "rgb(188,204,220)", VW / 2, 14, true);
+    for (let i = 0; i < this.vidas; i++) {
+      desenharCabeca(ctx, VW - 72 - i * 32, 26, 12);
+    }
+    // indicador de dash (centralizado)
+    if (this.estado === "jogando" || this.estado === "pausa") {
+      if (this.jogador.dashRecarga <= 0.0) {
+        desenharTexto(ctx, FONTE_PEQUENA, "DASH PRONTO",
+                      "rgb(120,235,255)", VW / 2, VH - 30, true, true, false);
+      } else {
+        desenharTexto(ctx, FONTE_PEQUENA, "dash recarregando…",
+                      "rgb(140,150,168)", VW / 2, VH - 30, true, true, false);
+      }
+    }
+  }  desenharMenu() {
+    ctx.save();
+    ctx.fillStyle = "rgba(6,10,26,0.66)";
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.restore();
+    desenharTexto(ctx, FONTE_TITULO, "PINGUIM vs MÍSSEIS",
+                  "rgb(140,220,255)", VW / 2, VH * 0.135, true, true);
+    desenharTexto(ctx, FONTE_MEDIA,
+                  "Complete as " + FASES + " fases e desvie dos mísseis!",
+                  BRANCO, VW / 2, VH * 0.21, true, true);
+
+    // pinguim grande e animado
+    const bob = Math.sin(this.tempo * 2.2) * 6;
+    ctx.save();
+    ctx.translate(VW / 2 - 3.4 * JOGADOR_LARG / 2, VH * 0.26 + bob);
+    ctx.scale(3.4, 3.4);
+    desenharPinguim(ctx, 0, 0, JOGADOR_LARG, JOGADOR_ALT, 1, this.tempo, true, 0);
+    ctx.restore();
+
+    const linhas = [
+      "Stick esquerdo (toque e arraste) — mover e direcionar o dash",
+      "PULO — pular (segure p/ mais alto; 2º toque no ar = pulo duplo)",
+      "DASH — dash na direção do stick (recarrega em ~0,9 s)",
+      "Teclado: setas/WASD · Espaço · Shift · P · R · M",
+    ];
+    let linha = VH * 0.56;
+    for (const texto of linhas) {
+      desenharTexto(ctx, FONTE_MEDIA, texto, "rgb(206,218,232)",
+                    VW / 2, linha, true, true);
+      linha += 30;
+    }
+
+    const pulso = 0.5 + 0.5 * Math.sin(this.tempo * 4);
+    ctx.save();
+    ctx.globalAlpha = (120 + 135 * pulso) / 255;
+    desenharTexto(ctx, FONTE_GRANDE, "TOQUE OU ENTER PARA COMEÇAR",
+                  "rgb(255,235,130)", VW / 2, VH * 0.82, true, true, false);
+    ctx.restore();
+  }
+
+  desenharPausa() {
+    ctx.save();
+    ctx.fillStyle = "rgba(6,10,26,0.55)";
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.restore();
+    desenharTexto(ctx, FONTE_TITULO, "PAUSADO", BRANCO,
+                  VW / 2, VH / 2 - 60, true, true);
+    desenharTexto(ctx, FONTE_MEDIA,
+                  "toque na tela (ou P) para continuar",
+                  "rgb(206,218,232)", VW / 2, VH / 2 - 10, true, true);
+    // botão REINICIAR
+    const b = { x: VW / 2, y: VH / 2 + 56, w: 230, h: 48 };
+    ctx.fillStyle = "rgba(255,255,255,0.14)";
+    rrect(ctx, b.x - b.w / 2, b.y - b.h / 2, b.w, b.h, 12);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.45)";
+    ctx.lineWidth = 2;
+    rrect(ctx, b.x - b.w / 2 + 1, b.y - b.h / 2 + 1, b.w - 2, b.h - 2, 12);
+    ctx.stroke();
+    desenharTexto(ctx, FONTE_MEDIA, "REINICIAR", BRANCO, b.x, b.y, true, true, false);
+  }
+
+  _desenharEstatisticas() {
+    let y = VH * 0.42;
+    const textos = [
+      "Pães coletados: " + this.paesTotal,
+      "Fase alcançada: " + this.fase + "/" + FASES,
+      "Pontos: " + this.pontos + "      Recorde: " + this.recorde,
+      "Tempo sobrevivido: " + this.tempoSurvivido.toFixed(1) + " s",
+    ];
+    for (const texto of textos) {
+      desenharTexto(ctx, FONTE_MEDIA, texto, BRANCO, VW / 2, y, true, true);
+      y += 36;
+    }
+  }
+
+  desenharFim() {
+    ctx.save();
+    ctx.fillStyle = "rgba(30,6,6,0.65)";
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.restore();
+    desenharTexto(ctx, FONTE_TITULO, "FIM DE JOGO",
+                  "rgb(255,120,100)", VW / 2, VH * 0.28, true, true);
+    this._desenharEstatisticas();
+    desenharTexto(ctx, FONTE_MEDIA,
+                  "Você recomeça da Fase 1!",
+                  "rgb(255,190,170)", VW / 2, VH * 0.675, true, true);
+    desenharTexto(ctx, FONTE_MEDIA,
+                  "toque na tela para jogar de novo",
+                  "rgb(206,218,232)", VW / 2, VH * 0.73, true, true);
+  }
+
+  desenharVitoria() {
+    ctx.save();
+    ctx.fillStyle = "rgba(8,26,14,0.65)";
+    ctx.fillRect(0, 0, VW, VH);
+    ctx.restore();
+    desenharTexto(ctx, FONTE_TITULO, "VOCÊ VENCEU!",
+                  "rgb(150,240,160)", VW / 2, VH * 0.30, true, true);
+    this._desenharEstatisticas();
+    desenharTexto(ctx, FONTE_MEDIA,
+                  "toque na tela para jogar de novo",
+                  "rgb(206,218,232)", VW / 2, VH * 0.715, true, true);
+  }
+
+  // --------------------------- STICK E BOTÕES ----------------------------
+  desenharControles() {
+    if (this.estado === "jogando") {
+      this.desenharStick();
+      this.desenharBotaoDash();
+      this.desenharBotaoPulo();
+      this.desenharBotaoPausa();
+    } else if (this.estado === "pausa") {
+      this.desenharBotaoPausa();
+    }
+    this.desenharBotaoSom();
+  }
+
+  desenharStick() {
+    if (stick.id === null) {
+      // dica discreta de onde apoiar o polegar
+      const hx = 100, hy = VH - 100;
+      ctx.save();
+      ctx.globalAlpha = 0.55;
+      ctx.fillStyle = "rgba(20,26,40,0.35)";
+      circulo(ctx, hx, hy, STICK_MAX + 16); ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.55)";
+      ctx.lineWidth = 2;
+      circulo(ctx, hx, hy, STICK_MAX + 16); ctx.stroke();
+      ctx.fillStyle = "rgba(235,242,250,0.30)";
+      circulo(ctx, hx, hy, 30); ctx.fill();
+      desenharTexto(ctx, FONTE_PEQUENA, "mover · direcionar dash",
+                    "rgba(206,218,232,0.85)", hx, hy - STICK_MAX - 26, true, true, false);
+      ctx.restore();
+    } else {
+      // base do stick no ponto do toque
+      ctx.save();
+      ctx.fillStyle = "rgba(20,26,40,0.40)";
+      circulo(ctx, stick.ax, stick.ay, STICK_MAX + 16); ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.35)";
+      ctx.lineWidth = 2;
+      circulo(ctx, stick.ax, stick.ay, STICK_MAX + 16); ctx.stroke();
+      // alavanca
+      const kx = stick.ax + stick.x * STICK_MAX;
+      const ky = stick.ay + stick.y * STICK_MAX;
+      ctx.fillStyle = "rgba(235,242,250,0.80)";
+      circulo(ctx, kx, ky, 30); ctx.fill();
+      ctx.strokeStyle = "rgba(24,26,34,0.65)";
+      ctx.lineWidth = 2;
+      circulo(ctx, kx, ky, 30); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  fundoBotao(nome) {
+    const pressionado = ponteirosAtivos.size > 0 &&
+      Array.from(ponteirosAtivos.values()).includes(nome);
+    return pressionado ? "rgba(120,180,220,0.55)" : "rgba(20,26,40,0.45)";
+  }
+
+  desenharBotaoDash() {
+    const b = layoutBotoes().dash;
+    ctx.fillStyle = this.fundoBotao("dash");
+    circulo(ctx, b.x, b.y, b.r); ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = 2;
+    circulo(ctx, b.x, b.y, b.r); ctx.stroke();
+    desenharTexto(ctx, FONTE_PEQUENA, "DASH", "rgba(235,242,250,0.92)",
+                  b.x, b.y, true, true, false);
+  }
+
+  desenharBotaoPulo() {
+    const b = layoutBotoes().pulo;
+    const pressionado = ponteirosAtivos.size > 0 &&
+      Array.from(ponteirosAtivos.values()).includes("pulo");
+    // botão de pulo com toque quente (destaque próprio)
+    ctx.fillStyle = pressionado ? "rgba(255,152,46,0.65)" : "rgba(255,152,46,0.32)";
+    circulo(ctx, b.x, b.y, b.r); ctx.fill();
+    ctx.strokeStyle = "rgba(255,205,130,0.75)";
+    ctx.lineWidth = 2;
+    circulo(ctx, b.x, b.y, b.r); ctx.stroke();
+    desenharTexto(ctx, FONTE_MEDIA, "PULO", "rgba(255,244,224,0.95)",
+                  b.x, b.y, true, true, false);
+  }
+
+  desenharBotaoPausa() {
+    const b = layoutBotoes().pausa;
+    ctx.fillStyle = this.fundoBotao("pausa");
+    circulo(ctx, b.x, b.y, b.r); ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = 2;
+    circulo(ctx, b.x, b.y, b.r); ctx.stroke();
+    ctx.fillStyle = "rgba(235,242,250,0.92)";
+    if (this.estado === "pausa") {
+      ctx.beginPath();
+      ctx.moveTo(b.x - 5, b.y - 8);
+      ctx.lineTo(b.x + 8, b.y);
+      ctx.lineTo(b.x - 5, b.y + 8);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.fillRect(b.x - 7, b.y - 8, 5, 16);
+      ctx.fillRect(b.x + 2, b.y - 8, 5, 16);
+    }
+  }
+
+  desenharBotaoSom() {
+    const b = layoutBotoes().som;
+    ctx.fillStyle = this.fundoBotao("som");
+    circulo(ctx, b.x, b.y, b.r); ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = 2;
+    circulo(ctx, b.x, b.y, b.r); ctx.stroke();
+    const x = b.x, y = b.y;
+    ctx.fillStyle = "rgba(235,242,250,0.92)";
+    // caixa do alto-falante
+    ctx.beginPath();
+    ctx.moveTo(x - 9, y - 3);
+    ctx.lineTo(x - 5, y - 3);
+    ctx.lineTo(x, y - 8);
+    ctx.lineTo(x, y + 8);
+    ctx.lineTo(x - 5, y + 3);
+    ctx.lineTo(x - 9, y + 3);
+    ctx.closePath();
+    ctx.fill();
+    if (mutado) {
+      ctx.strokeStyle = "rgb(255,90,80)";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(x - 10, y - 10);
+      ctx.lineTo(x + 10, y + 10);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = "rgba(235,242,250,0.92)";
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(x + 1, y, 6, -0.9, 0.9); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x + 1, y, 10, -0.9, 0.9); ctx.stroke();
+    }
+  }
+}// ------------------------------- ENTRADA ----------------------------------
+// Botões à direita/topo (posição acompanha a viewport).
+function layoutBotoes() {
+  return {
+    pulo:  { x: VW - 90, y: VH - 100, r: 54 },
+    dash:  { x: VW - 195, y: VH - 155, r: 40 },
+    pausa: { x: VW - 32, y: 32, r: 22 },
+    som:   { x: VW - 32, y: 86, r: 22 },
+  };
+}
+const ponteirosAtivos = new Map(); // pointerId -> nome do botão
+
+function botaoEm(x, y) {
+  const bots = layoutBotoes();
+  for (const nome of ["som", "pausa", "pulo", "dash"]) {
+    const b = bots[nome];
+    if (Math.hypot(x - b.x, y - b.y) <= b.r + 8) return nome;
+  }
+  return null;
+}
+
+function emBotaoReiniciar(x, y) {
+  const b = { x: VW / 2, y: VH / 2 + 56, w: 230, h: 48 };
+  return Math.abs(x - b.x) <= b.w / 2 + 6 && Math.abs(y - b.y) <= b.h / 2 + 6;
+}
+
+function paraCoordenadas(clientX, clientY) {
+  const r = canvas.getBoundingClientRect();
+  return [(clientX - r.left) / r.width * VW,
+          (clientY - r.top) / r.height * VH];
+}
+
+function limparEntrada() {
+  teclas.esq = false; teclas.dir = false;
+  teclas.cima = false; teclas.baixo = false;
+  ponteirosAtivos.clear();
+  stickSoltar();
+}
+
+function apertarBotao(nome) {
+  const j = jogo;
+  if (nome === "som") { alternarSom(); return; }
+  if (nome === "pausa") {
+    if (j.estado === "jogando") { j.estado = "pausa"; limparEntrada(); }
+    else if (j.estado === "pausa") j.estado = "jogando";
+    return;
+  }
+  if (nome === "pulo") { j.jogador.registrarPulo(); return; }
+  if (nome === "dash") { j.jogador.iniciarDash(j); return; }
+}
+
+function pointerDown(e) {
+  e.preventDefault();
+  desbloquearAudio();
+  const c = paraCoordenadas(e.clientX, e.clientY);
+  const x = c[0], y = c[1];
+  // som e pausa funcionam em qualquer estado
+  const nome = botaoEm(x, y);
+  if (nome === "som" || nome === "pausa") {
+    ponteirosAtivos.set(e.pointerId, nome);
+    apertarBotao(nome);
+    return;
+  }
+  if (jogo.estado === "menu" || jogo.estado === "fim"
+      || jogo.estado === "vitoria") { iniciarPartida(); return; }
+  if (jogo.estado === "pausa") {
+    if (emBotaoReiniciar(x, y)) { iniciarPartida(); return; }
+    jogo.estado = "jogando";
+    return;
+  }
+  // jogando: botões de ação
+  if (nome === "pulo" || nome === "dash") {
+    ponteirosAtivos.set(e.pointerId, nome);
+    apertarBotao(nome);
+    return;
+  }
+  // metade esquerda da tela = stick analógico
+  if (x < VW * 0.45 && stick.id === null) {
+    stick.id = e.pointerId;
+    stick.ax = x; stick.ay = y;
+    stickAtualizar(x, y);
+  }
+}
+
+function pointerMove(e) {
+  if (e.pointerId === stick.id) {
+    const c = paraCoordenadas(e.clientX, e.clientY);
+    stickAtualizar(c[0], c[1]);
+  }
+}
+
+function pointerUp(e) {
+  if (e.pointerId === stick.id) {
+    stickSoltar();
+    return;
+  }
+  const nome = ponteirosAtivos.get(e.pointerId);
+  ponteirosAtivos.delete(e.pointerId);
+  // soltar o botão de pulo corta a subida (pulo variável)
+  if (nome === "pulo" && jogo) jogo.jogador.cortarPulo();
+}
+
+// ---- teclado (desktop/emulador): mesmos comandos do original ----
+function teclaPressionada(codigo) {
+  const j = jogo;
+  if (j.estado === "menu") {
+    if (codigo === "Enter" || codigo === "Space"
+        || codigo === "ArrowUp" || codigo === "KeyW") {
+      iniciarPartida();
+    }
+  } else if (j.estado === "jogando") {
+    if (codigo === "Space" || codigo === "ArrowUp" || codigo === "KeyW") {
+      j.jogador.registrarPulo();
+    } else if (codigo === "ShiftLeft" || codigo === "ShiftRight") {
+      j.jogador.iniciarDash(j);
+    } else if (codigo === "KeyP" || codigo === "Escape") {
+      j.estado = "pausa";
+    } else if (codigo === "KeyR") {
+      iniciarPartida();
+    }
+  } else if (j.estado === "pausa") {
+    if (codigo === "KeyP" || codigo === "Escape" || codigo === "Enter") {
+      j.estado = "jogando";
+    } else if (codigo === "KeyR") {
+      iniciarPartida();
+    }
+  } else if (j.estado === "fim" || j.estado === "vitoria") {
+    if (codigo === "Enter" || codigo === "KeyR" || codigo === "Space") {
+      iniciarPartida();
+    } else if (codigo === "Escape") {
+      j.reiniciar();
+      j.estado = "menu";
+    }
+  }
+  if (codigo === "KeyM") alternarSom();
+}
+
+window.addEventListener("keydown", (e) => {
+  const codigo = e.code;
+  if (codigo === "ArrowLeft" || codigo === "ArrowRight"
+      || codigo === "ArrowUp" || codigo === "ArrowDown"
+      || codigo === "Space") {
+    e.preventDefault();
+  }
+  if (e.repeat) return;
+  desbloquearAudio();
+  if (codigo === "ArrowLeft" || codigo === "KeyA") teclas.esq = true;
+  if (codigo === "ArrowRight" || codigo === "KeyD") teclas.dir = true;
+  if (codigo === "ArrowUp" || codigo === "KeyW") teclas.cima = true;
+  if (codigo === "ArrowDown" || codigo === "KeyS") teclas.baixo = true;
+  teclaPressionada(codigo);
+});
+
+window.addEventListener("keyup", (e) => {
+  const codigo = e.code;
+  if (codigo === "ArrowLeft" || codigo === "KeyA") teclas.esq = false;
+  if (codigo === "ArrowRight" || codigo === "KeyD") teclas.dir = false;
+  if (codigo === "ArrowUp" || codigo === "KeyW") {
+    teclas.cima = false;
+    if (jogo) jogo.jogador.cortarPulo();
+  }
+  if (codigo === "ArrowDown" || codigo === "KeyS") teclas.baixo = false;
+  if (codigo === "Space" && jogo) jogo.jogador.cortarPulo();
+});
+
+canvas.addEventListener("pointerdown", pointerDown);
+window.addEventListener("pointermove", pointerMove);
+window.addEventListener("pointerup", pointerUp);
+window.addEventListener("pointercancel", pointerUp);
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (jogo && jogo.estado === "jogando") jogo.estado = "pausa";
+    limparEntrada();
+    pararMusica();
+    if (audioCtx) audioCtx.suspend().catch(() => {});
+  } else {
+    if (audioCtx) audioCtx.resume().catch(() => {});
+    if (!mutado && audioOk) iniciarMusica();
+  }
+});
+
+window.addEventListener("resize", ajustarTela);
+
+// ---------------------------- LAÇO PRINCIPAL -------------------------------
+let jogo = null;
+let ultimoQuadro = 0;
+
+function iniciarPartida() {
+  jogo.reiniciar();
+  jogo.estado = "jogando";
+}
+
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  if (!ultimoQuadro) ultimoQuadro = agora;
+  let dtBruto = (agora - ultimoQuadro) / 1000;
+  ultimoQuadro = agora;
+  if (dtBruto > 0.25) dtBruto = 0.25; // proteção ao voltar de segundo plano
+  jogo.tempoReal += dtBruto;
+  const dt = Math.min(dtBruto, 1 / 30);
+  jogo.atualizar(dt);
+  jogo.desenhar();
+}
+
+// ------------------------------ ARRANQUE ----------------------------------
+ajustarTela();
+jogo = new Jogo();
+jogo.ceu = jogo.criarCeu();
+window.__jogo = jogo; // gancho para depuração/testes
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>
